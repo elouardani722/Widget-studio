@@ -21,7 +21,15 @@ class ProjectDatabaseTest {
             val project = WidgetProject(
                 id = "test-project",
                 title = "Desk clock",
-                elements = listOf(WidgetElement(type = "CLOCK", text = "09:41")),
+                elements = listOf(WidgetElement(
+                    type = "CLOCK",
+                    text = "09:41",
+                    width = 0.72f,
+                    height = 0.34f,
+                    rotation = 12f,
+                    bold = true,
+                    color = 0xFF74E0B2.toInt(),
+                )),
             )
             database.projects().upsert(project.toEntity())
 
@@ -30,6 +38,10 @@ class ProjectDatabaseTest {
             assertEquals(project.id, restored?.id)
             assertEquals(project.title, restored?.title)
             assertEquals(project.elements.single().text, restored?.elements?.single()?.text)
+            assertEquals(project.elements.single().width, restored?.elements?.single()?.width ?: 0f, 0f)
+            assertEquals(project.elements.single().rotation, restored?.elements?.single()?.rotation ?: 0f, 0f)
+            assertEquals(project.elements.single().bold, restored?.elements?.single()?.bold)
+            assertEquals(project.elements.single().color, restored?.elements?.single()?.color)
         } finally {
             database.close()
         }

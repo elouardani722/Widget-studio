@@ -65,7 +65,7 @@ fun WidgetProject.toEntity(): ProjectEntity = ProjectEntity(
     canvasWidth = canvasWidth,
     canvasHeight = canvasHeight,
     backgroundColor = backgroundColor,
-    elementsJson = ProjectCodec.encode(this),
+    elementsJson = ProjectCodec.encode(copy(elements = elements.map { it.copy(imageData = null) })),
     updatedAt = updatedAt,
 )
 

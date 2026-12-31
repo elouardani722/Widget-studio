@@ -1,10 +1,14 @@
 package com.widgetstudio.app
 
 import android.os.Bundle
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +34,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -62,18 +68,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.widgetstudio.app.data.WidgetElement
 import com.widgetstudio.app.data.WidgetProject
+import java.io.File
+import androidx.compose.foundation.verticalScroll
 import kotlinx.coroutines.launch
 import org.json.JSONException
 import java.io.IOException
@@ -87,6 +101,9 @@ class MainActivity : ComponentActivity() {
         setContent { WidgetStudioApp(studioViewModel) }
     }
 }
+
+private fun snap(value: Float, step: Float, enabled: Boolean): Float =
+    if (!enabled || step <= 0f) value else (value / step).roundToInt() * step
 
 private val ink = Color(0xFF0A1020)
 private val panel = Color(0xFF141D31)
@@ -103,6 +120,7 @@ private fun WidgetStudioApp(viewModel: WidgetStudioViewModel) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var pendingReplaceImageId by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
@@ -114,6 +132,8 @@ private fun WidgetStudioApp(viewModel: WidgetStudioViewModel) {
             } catch (error: IOException) {
                 scope.launch { snackbar.showSnackbar("Export failed: ${error.localizedMessage ?: "file unavailable"}") }
             } catch (error: IllegalStateException) {
+                scope.launch { snackbar.showSnackbar(error.message ?: "Export failed") }
+            } catch (error: IllegalArgumentException) {
                 scope.launch { snackbar.showSnackbar(error.message ?: "Export failed") }
             }
         }
@@ -129,22 +149,39 @@ private fun WidgetStudioApp(viewModel: WidgetStudioViewModel) {
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
-                        require(total <= 1_000_000) { "Project file is too large." }
+                        require(total <= 16_000_000) { "Project file is too large." }
                         output.write(buffer, 0, count)
                     }
                     val bytes = output.toByteArray()
-                    require(bytes.size <= 1_000_000) { "Project file is too large." }
+                    require(bytes.size <= 16_000_000) { "Project file is too large." }
                     bytes.toString(Charsets.UTF_8)
                 } ?: error("Unable to read the selected file.")
-                viewModel.importProject(json)
-                selectedTab = 3
-                scope.launch { snackbar.showSnackbar("Project imported") }
+                viewModel.importProject(json) { result ->
+                    result.onSuccess {
+                        selectedTab = 3
+                        scope.launch { snackbar.showSnackbar("Project imported") }
+                    }.onFailure { error ->
+                        scope.launch { snackbar.showSnackbar("Import failed: ${error.localizedMessage ?: "invalid project"}") }
+                    }
+                }
             } catch (error: IOException) {
                 scope.launch { snackbar.showSnackbar("Import failed: ${error.localizedMessage ?: "file unavailable"}") }
             } catch (error: IllegalArgumentException) {
                 scope.launch { snackbar.showSnackbar("Import failed: ${error.localizedMessage ?: "invalid project"}") }
             } catch (error: JSONException) {
                 scope.launch { snackbar.showSnackbar("Import failed: the project file is corrupted") }
+            }
+        }
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let { selected ->
+            viewModel.importImage(selected, pendingReplaceImageId) { result ->
+                result.onSuccess {
+                    selectedTab = 3
+                    scope.launch { snackbar.showSnackbar("Image added to canvas") }
+                }.onFailure { error ->
+                    scope.launch { snackbar.showSnackbar(error.message ?: "Image import failed") }
+                    }
             }
         }
     }
@@ -196,8 +233,17 @@ private fun WidgetStudioApp(viewModel: WidgetStudioViewModel) {
                             project = current,
                             onUpdate = viewModel::updateProject,
                             onAdd = viewModel::addElement,
+                            onAddShape = viewModel::addShape,
                             onCreate = { viewModel.createProject(); selectedTab = 3 },
                             onExport = { exportLauncher.launch("${current?.title ?: "widget"}.json") },
+                            onUndo = viewModel::undo,
+                            onRedo = viewModel::redo,
+                            onDuplicate = viewModel::duplicateElement,
+                            onReorder = viewModel::reorderElement,
+                            onImportImage = { replaceId ->
+                                pendingReplaceImageId = replaceId
+                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
                         )
                         else -> SettingsScreen(dark = dark, onToggleTheme = viewModel::toggleTheme)
                     }
@@ -394,8 +440,14 @@ private fun EditorScreen(
     project: WidgetProject?,
     onUpdate: ((WidgetProject) -> WidgetProject) -> Unit,
     onAdd: (String) -> Unit,
+    onAddShape: (String) -> Unit,
     onCreate: () -> Unit,
     onExport: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onDuplicate: (String) -> Unit,
+    onReorder: (String, Int) -> Unit,
+    onImportImage: (String?) -> Unit,
 ) {
     if (project == null) {
         Column(Modifier.fillMaxSize()) {
@@ -406,7 +458,14 @@ private fun EditorScreen(
         return
     }
     var selectedId by remember(project.id) { mutableStateOf(project.elements.lastOrNull()?.id) }
-    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+    var colorTarget by rememberSaveable(project.id) { mutableStateOf("fill") }
+    var grid by rememberSaveable(project.id) { mutableStateOf(true) }
+    LaunchedEffect(project.elements.lastOrNull()?.id) {
+        project.elements.lastOrNull()?.let { latest ->
+            if (latest.id != selectedId) selectedId = latest.id
+        }
+    }
+    Column(Modifier.fillMaxSize().navigationBarsPadding().verticalScroll(rememberScrollState())) {
         Header("Live canvas", "Editor", trailing = {
             TextButton(onClick = onExport) { Text("Export") }
         })
@@ -414,8 +473,38 @@ private fun EditorScreen(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("TEXT" to "＋ Text", "SHAPE" to "◧ Shape", "CLOCK" to "◷ Clock", "BATTERY" to "▰ Battery").forEach { (type, label) ->
+            listOf("TEXT" to "＋ Text", "CLOCK" to "◷ Clock", "DATE" to "Date", "BATTERY" to "▰ Battery", "PROGRESS" to "Progress").forEach { (type, label) ->
                 FilterChip(selected = false, onClick = { onAdd(type); selectedId = null }, label = { Text(label) })
+            }
+            FilterChip(selected = false, onClick = { onImportImage(null) }, label = { Text("▧ Image") })
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            listOf(
+                "square", "rectangle", "rounded", "circle", "oval", "triangle",
+                "diamond", "pentagon", "hexagon", "star", "line", "arrow",
+            ).forEach { shape ->
+                FilterChip(
+                    selected = false,
+                    onClick = { onAddShape(shape); selectedId = null },
+                    label = { Text(shape.replaceFirstChar(Char::uppercase)) },
+                )
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(onClick = onUndo) { Text("↶ Undo") }
+                TextButton(onClick = onRedo) { Text("↷ Redo") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Grid", color = Color(0xFF9BA8C3), style = MaterialTheme.typography.labelSmall)
+                Switch(checked = grid, onCheckedChange = { grid = it })
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -428,42 +517,138 @@ private fun EditorScreen(
         ) {
             val maxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val maxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val snapX = with(density) { 18.dp.toPx() / maxWidthPx }
+            val snapY = with(density) { 18.dp.toPx() / maxHeightPx }
+            if (grid) {
+                CanvasGrid()
+            }
             project.elements.forEach { element ->
+                if (element.hidden) return@forEach
                 val selected = selectedId == element.id
+                val shape = elementShape(element)
+                val brush = element.gradientEndColor?.let {
+                    if (element.gradientType == "radial") Brush.radialGradient(listOf(Color(element.color), Color(it)))
+                    else Brush.linearGradient(listOf(Color(element.color), Color(it)))
+                } ?: Brush.linearGradient(listOf(Color(element.color), Color(element.color)))
                 Box(
                     Modifier
                         .offset { IntOffset((maxWidthPx * element.x).roundToInt(), (maxHeightPx * element.y).roundToInt()) }
-                        .clip(RoundedCornerShape(12.dp))
-                        .then(if (selected) Modifier.border(1.dp, accent, RoundedCornerShape(12.dp)) else Modifier)
-                        .background(if (element.type == "SHAPE") Color(element.color).copy(alpha = 0.28f) else Color.Transparent)
+                        .size(
+                            width = (maxWidthPx * element.width).toInt().coerceAtLeast(32).let { with(androidx.compose.ui.platform.LocalDensity.current) { it.toDp() } },
+                            height = (maxHeightPx * element.height).toInt().coerceAtLeast(24).let { with(androidx.compose.ui.platform.LocalDensity.current) { it.toDp() } },
+                        )
+                        .graphicsLayer { rotationZ = element.rotation; alpha = element.opacity }
+                        .then(if (element.shadowBlur > 0f) Modifier.shadow(
+                            elevation = element.shadowBlur.dp,
+                            shape = shape,
+                            ambientColor = Color(element.shadowColor),
+                            spotColor = Color(element.shadowColor),
+                        ) else Modifier)
+                        .clip(shape)
+                        .then(if (selected) Modifier.border(1.5.dp, accent, shape) else Modifier)
+                        .then(if (element.type == "SHAPE") Modifier.background(brush, shape) else Modifier)
+                        .then(if ((element.type == "SHAPE" || element.type == "IMAGE") && element.borderWidth > 0f) Modifier.border(element.borderWidth.dp, Color(element.borderColor), shape) else Modifier)
                         .clickable { selectedId = element.id }
-                        .pointerInput(element.id, maxWidthPx, maxHeightPx) {
-                            detectDragGestures { change, drag ->
+                        .pointerInput(element.id, maxWidthPx, maxHeightPx, element.locked) {
+                            if (!element.locked) detectDragGestures { change, drag ->
                                 change.consume()
                                 selectedId = element.id
                                 onUpdate { current ->
                                     current.copy(elements = current.elements.map { item ->
                                         if (item.id == element.id) item.copy(
-                                            x = (item.x + drag.x / maxWidthPx).coerceIn(0f, 0.9f),
-                                            y = (item.y + drag.y / maxHeightPx).coerceIn(0f, 0.86f),
+                                            x = snap((item.x + drag.x / maxWidthPx).coerceIn(0f, (1f - item.width).coerceAtLeast(0f)), snapX, grid),
+                                            y = snap((item.y + drag.y / maxHeightPx).coerceIn(0f, (1f - item.height).coerceAtLeast(0f)), snapY, grid),
                                         ) else item
                                     })
                                 }
                             }
                         }
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    Text(
-                        text = when (element.type) {
-                            "CLOCK" -> java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
-                            "BATTERY" -> element.text
-                            else -> element.text
-                        },
-                        color = Color(element.color),
-                        fontSize = element.size.sp,
-                        fontWeight = if (element.type == "CLOCK") FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 2,
-                    )
+                    when (element.type) {
+                        "IMAGE" -> {
+                            val context = LocalContext.current
+                            val image = remember(element.imagePath) {
+                                element.imagePath?.let { path ->
+                                    if (path.startsWith("widget-assets/") && !path.contains("..")) {
+                                        BitmapFactory.decodeFile(File(context.filesDir, path).absolutePath)?.asImageBitmap()
+                                    } else null
+                                }
+                            }
+                            if (image != null) {
+                                androidx.compose.foundation.Image(
+                                    bitmap = image,
+                                    contentDescription = "Imported image",
+                                    contentScale = when (element.imageScale) {
+                                        "fit" -> androidx.compose.ui.layout.ContentScale.Fit
+                                        "fill" -> androidx.compose.ui.layout.ContentScale.FillBounds
+                                        else -> androidx.compose.ui.layout.ContentScale.Crop
+                                    },
+                                    modifier = Modifier.fillMaxSize().clip(elementShape(element)),
+                                )
+                            } else {
+                                Text("Image unavailable", color = Color.White, fontSize = 11.sp)
+                            }
+                        }
+                        "PROGRESS" -> {
+                            Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f))) {
+                                Box(Modifier.fillMaxWidth(0.72f).fillMaxSize().background(brush, CircleShape))
+                            }
+                        }
+                        "SHAPE" -> Unit
+                        else -> Text(
+                            text = when (element.type) {
+                                "CLOCK" -> java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
+                                "DATE" -> java.text.SimpleDateFormat("EEE, MMM d", java.util.Locale.getDefault()).format(java.util.Date())
+                                "BATTERY" -> element.text
+                                else -> element.text
+                            },
+                            fontSize = element.size.sp,
+                            fontWeight = if (element.bold || element.type == "CLOCK") FontWeight.Bold else FontWeight.Medium,
+                            fontStyle = if (element.italic) FontStyle.Italic else FontStyle.Normal,
+                            textDecoration = if (element.underline) TextDecoration.Underline else TextDecoration.None,
+                            letterSpacing = element.letterSpacing.sp,
+                            textAlign = when (element.textAlign) {
+                                "center" -> TextAlign.Center
+                                "end" -> TextAlign.End
+                                else -> TextAlign.Start
+                            },
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                                .then(element.textBackgroundColor?.let { Modifier.background(Color(it), RoundedCornerShape(6.dp)).padding(4.dp) } ?: Modifier),
+                            style = TextStyle(
+                                brush = element.gradientEndColor?.let { Brush.linearGradient(listOf(Color(element.color), Color(it))) },
+                                fontFamily = when (element.fontFamily) {
+                                    "serif" -> androidx.compose.ui.text.font.FontFamily.Serif
+                                    "mono" -> androidx.compose.ui.text.font.FontFamily.Monospace
+                                    "cursive" -> androidx.compose.ui.text.font.FontFamily.Cursive
+                                    else -> androidx.compose.ui.text.font.FontFamily.SansSerif
+                                },
+                                lineHeight = (element.size * element.lineSpacing).sp,
+                            ),
+                        )
+                    }
+                    if (selected && !element.locked) {
+                        Box(
+                            Modifier.align(Alignment.BottomEnd).size(22.dp).clip(CircleShape)
+                                .background(accent)
+                                .pointerInput(element.id, maxWidthPx, maxHeightPx) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        onUpdate { current ->
+                                            current.copy(elements = current.elements.map { item ->
+                                                if (item.id == element.id) item.copy(
+                                                    width = (item.width + drag.x / maxWidthPx).coerceIn(0.08f, 1f),
+                                                    height = (item.height + drag.y / maxHeightPx).coerceIn(0.06f, 1f),
+                                                ) else item
+                                            })
+                                        }
+                                    }
+                                },
+                        )
+                    }
                 }
             }
             if (project.elements.isEmpty()) {
@@ -504,28 +689,349 @@ private fun EditorScreen(
         ) {
             val selected = project.elements.firstOrNull { it.id == selectedId }
             if (selected != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    listOf(0xFFF5F7FF.toInt(), 0xFF74E0B2.toInt(), 0xFFB9A2FF.toInt(), 0xFFFFC979.toInt()).forEach { color ->
-                        Box(
-                            Modifier.size(28.dp).clip(CircleShape).background(Color(color))
-                                .then(if (selected.color == color) Modifier.border(2.dp, accent, CircleShape) else Modifier)
-                                .clickable {
-                                    onUpdate { current ->
-                                        current.copy(elements = current.elements.map { if (it.id == selected.id) it.copy(color = color) else it })
-                                    }
-                                },
-                        )
-                    }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { onDuplicate(selected.id) }) { Text("Duplicate") }
+                    TextButton(onClick = { onReorder(selected.id, 1) }) { Text("Forward") }
+                    TextButton(onClick = { onReorder(selected.id, -1) }) { Text("Back") }
+                    TextButton(onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(hidden = !it.hidden) else it }) } }) { Text(if (selected.hidden) "Show" else "Hide") }
+                    TextButton(onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(locked = !it.locked) else it }) } }) { Text(if (selected.locked) "Unlock" else "Lock") }
+                    TextButton(onClick = {
+                        onUpdate { current -> current.copy(elements = current.elements.filterNot { it.id == selected.id }) }
+                        selectedId = null
+                    }) { Text("Delete", color = Color(0xFFFF8C9C)) }
                 }
-                TextButton(onClick = {
-                    onUpdate { current -> current.copy(elements = current.elements.filterNot { it.id == selected.id }) }
-                    selectedId = null
-                }) { Text("Delete", color = Color(0xFFFF8C9C)) }
             } else {
                 Text("Drag items to arrange", color = Color(0xFF9BA8C3), style = MaterialTheme.typography.labelSmall)
                 TextButton(onClick = onExport) { Text("Save & share") }
             }
         }
+        val selected = project.elements.firstOrNull { it.id == selectedId }
+        if (selected != null) {
+            Text("Selected · ${selected.type.lowercase().replaceFirstChar(Char::uppercase)}", Modifier.padding(horizontal = 20.dp), color = accent, style = MaterialTheme.typography.labelMedium)
+            if (selected.type == "IMAGE") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { onImportImage(selected.id) }) { Text("Replace image") }
+                    listOf("fit", "crop", "fill").forEach { mode ->
+                        FilterChip(selected.imageScale == mode, onClick = {
+                            onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(imageScale = mode) else it }) }
+                        }, label = { Text(mode) })
+                    }
+                }
+            }
+            if (selected.type == "TEXT" || selected.type == "CLOCK" || selected.type == "DATE" || selected.type == "BATTERY") {
+                OutlinedTextField(
+                    value = selected.text,
+                    onValueChange = { text -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(text = text.take(200)) else it }) } },
+                    label = { Text("Text content") },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                )
+                SliderProperty("Font size", selected.size, 10f..64f, onValue = { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(size = value) else it }) }
+                })
+                SliderProperty("Letter spacing", selected.letterSpacing, -0.2f..1f, onValue = { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(letterSpacing = value) else it }) }
+                })
+                SliderProperty("Line spacing", selected.lineSpacing, 0.5f..2.5f, onValue = { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(lineSpacing = value) else it }) }
+                })
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected.bold, onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(bold = !it.bold) else it }) } }, label = { Text("Bold") })
+                    FilterChip(selected.italic, onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(italic = !it.italic) else it }) } }, label = { Text("Italic") })
+                    FilterChip(selected.underline, onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(underline = !it.underline) else it }) } }, label = { Text("Underline") })
+                    listOf("start", "center", "end").forEach { align ->
+                        FilterChip(selected.textAlign == align, onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(textAlign = align) else it }) } }, label = { Text(align) })
+                    }
+                    listOf("sans", "serif", "mono", "cursive").forEach { font ->
+                        FilterChip(selected.fontFamily == font, onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(fontFamily = font) else it }) } }, label = { Text(font) })
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = selected.layerName,
+                onValueChange = { name -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(layerName = name.take(60)) else it }) } },
+                label = { Text("Layer name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+            )
+            if (selected.type == "SHAPE" || selected.type == "IMAGE" || selected.type == "PROGRESS") {
+                SliderProperty("Width", selected.width, 0.08f..1f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(width = value) else it }) } })
+                SliderProperty("Height", selected.height, 0.06f..1f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(height = value) else it }) } })
+                SliderProperty("Rotation", selected.rotation, -180f..180f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(rotation = value) else it }) } })
+                if (selected.type == "SHAPE" || selected.type == "IMAGE") {
+                    SliderProperty("Corner radius", selected.cornerRadius, 0f..64f, onValue = { value ->
+                        onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(cornerRadius = value, cornerTopStart = value, cornerTopEnd = value, cornerBottomStart = value, cornerBottomEnd = value) else it }) }
+                    })
+                    NumericProperty("Corner radius", selected.cornerRadius, 0f..128f) { value ->
+                        onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(cornerRadius = value, cornerTopStart = value, cornerTopEnd = value, cornerBottomStart = value, cornerBottomEnd = value) else it }) }
+                    }
+                    listOf("Top left" to "cornerTopStart", "Top right" to "cornerTopEnd", "Bottom right" to "cornerBottomEnd", "Bottom left" to "cornerBottomStart").forEach { (label, corner) ->
+                        val value = when (corner) {
+                            "cornerTopStart" -> selected.cornerTopStart
+                            "cornerTopEnd" -> selected.cornerTopEnd
+                            "cornerBottomEnd" -> selected.cornerBottomEnd
+                            else -> selected.cornerBottomStart
+                        }
+                        SliderProperty(label, value, 0f..64f, onValue = { radius ->
+                            onUpdate { p -> p.copy(elements = p.elements.map { item ->
+                                if (item.id == selected.id) when (corner) {
+                                    "cornerTopStart" -> item.copy(cornerTopStart = radius)
+                                    "cornerTopEnd" -> item.copy(cornerTopEnd = radius)
+                                    "cornerBottomEnd" -> item.copy(cornerBottomEnd = radius)
+                                    else -> item.copy(cornerBottomStart = radius)
+                                } else item
+                            }) }
+                        })
+                    }
+                }
+                SliderProperty("Border width", selected.borderWidth, 0f..16f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(borderWidth = value) else it }) } })
+            }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("fill", "border", "shadow").forEach { target ->
+                    FilterChip(colorTarget == target, onClick = { colorTarget = target }, label = { Text(target.replaceFirstChar(Char::uppercase)) })
+                }
+            }
+            ColorEditor(
+                color = when (colorTarget) {
+                    "border" -> selected.borderColor
+                    "shadow" -> selected.shadowColor
+                    else -> selected.color
+                },
+                gradientEnd = selected.gradientEndColor,
+                gradientType = selected.gradientType,
+                onColor = { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) when (colorTarget) {
+                        "border" -> it.copy(borderColor = value)
+                        "shadow" -> it.copy(shadowColor = value)
+                        else -> it.copy(color = value)
+                    } else it }) }
+                },
+                onGradient = { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(gradientEndColor = value) else it }) }
+                },
+                onGradientType = { type ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(gradientType = type) else it }) }
+                },
+            )
+            SliderProperty("Opacity", selected.opacity, 0f..1f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(opacity = value) else it }) } })
+            SliderProperty("Shadow blur", selected.shadowBlur, 0f..32f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(shadowBlur = value) else it }) } })
+            SliderProperty("Shadow X", selected.shadowOffsetX, -32f..32f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(shadowOffsetX = value) else it }) } })
+            SliderProperty("Shadow Y", selected.shadowOffsetY, -32f..32f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(shadowOffsetY = value) else it }) } })
+            if (selected.type == "TEXT") {
+                FilterChip(selected.textBackgroundColor != null, onClick = {
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(textBackgroundColor = it.textBackgroundColor ?: 0xFF172033.toInt()) else it }) }
+                }, label = { Text(if (selected.textBackgroundColor == null) "Add text background" else "Text background on") })
+            }
+        }
+        Text("LAYERS", Modifier.padding(start = 20.dp, top = 12.dp, bottom = 4.dp), color = accent, style = MaterialTheme.typography.labelMedium, letterSpacing = 1.2.sp)
+        project.elements.asReversed().forEach { layer ->
+            Row(
+                Modifier.fillMaxWidth().clickable { selectedId = layer.id }.padding(horizontal = 18.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(if (selectedId == layer.id) "●  ${layer.layerName.ifBlank { layer.type }}" else "○  ${layer.layerName.ifBlank { layer.type }}", color = if (selectedId == layer.id) accent else MaterialTheme.colorScheme.onBackground, modifier = Modifier.clickable { selectedId = layer.id })
+                Row {
+                    TextButton(onClick = { onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == layer.id) it.copy(hidden = !it.hidden) else it }) } }) { Text(if (layer.hidden) "Hidden" else "Visible") }
+                    TextButton(onClick = { onReorder(layer.id, -1) }) { Text("↓") }
+                }
+            }
+        }
+        Spacer(Modifier.height(30.dp))
+    }
+}
+
+@Composable
+private fun SliderProperty(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onValue: (Float) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(104.dp), style = MaterialTheme.typography.labelSmall, color = Color(0xFFB8C2D8))
+        Slider(value = value.coerceIn(range), onValueChange = onValue, valueRange = range)
+        Text("%.1f".format(java.util.Locale.US, value), Modifier.width(40.dp), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.End)
+    }
+}
+
+@Composable
+private fun elementShape(element: WidgetElement): androidx.compose.ui.graphics.Shape =
+    when (element.shape) {
+        "circle" -> CircleShape
+        "square", "rectangle" -> androidx.compose.foundation.shape.RectangleShape
+        "oval" -> androidx.compose.foundation.shape.RoundedCornerShape(percent = 50)
+        "triangle" -> GenericShape { size, _ ->
+            moveTo(size.width / 2, 0f); lineTo(size.width, size.height); lineTo(0f, size.height); close()
+        }
+        "diamond" -> GenericShape { size, _ ->
+            moveTo(size.width / 2, 0f); lineTo(size.width, size.height / 2); lineTo(size.width / 2, size.height); lineTo(0f, size.height / 2); close()
+        }
+        "arrow" -> GenericShape { size, _ ->
+            moveTo(0f, size.height * 0.3f)
+            lineTo(size.width * 0.62f, size.height * 0.3f)
+            lineTo(size.width * 0.62f, 0f)
+            lineTo(size.width, size.height * 0.5f)
+            lineTo(size.width * 0.62f, size.height)
+            lineTo(size.width * 0.62f, size.height * 0.7f)
+            lineTo(0f, size.height * 0.7f)
+            close()
+        }
+        "pentagon", "hexagon", "star" -> GenericShape { size, _ ->
+            val points = when (element.shape) { "pentagon" -> 5; "hexagon" -> 6; else -> 10 }
+            for (i in 0 until points) {
+                val ratio = if (element.shape == "star" && i % 2 == 1) 0.42f else 0.5f
+                val angle = Math.PI * 2 * i / points - Math.PI / 2
+                val x = size.width / 2 + kotlin.math.cos(angle).toFloat() * size.width * ratio
+                val y = size.height / 2 + kotlin.math.sin(angle).toFloat() * size.height * ratio
+                if (i == 0) moveTo(x, y) else lineTo(x, y)
+            }
+            close()
+        }
+        else -> androidx.compose.foundation.shape.RoundedCornerShape(
+            topStart = element.cornerTopStart.dp,
+            topEnd = element.cornerTopEnd.dp,
+            bottomEnd = element.cornerBottomEnd.dp,
+            bottomStart = element.cornerBottomStart.dp,
+        )
+    }
+
+@Composable
+private fun CanvasGrid() {
+    androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+        val step = 18.dp.toPx()
+        val gridColor = Color.White.copy(alpha = 0.055f)
+        var x = 0f
+        while (x < size.width) {
+            drawLine(gridColor, androidx.compose.ui.geometry.Offset(x, 0f), androidx.compose.ui.geometry.Offset(x, size.height), 0.5.dp.toPx())
+            x += step
+        }
+        var y = 0f
+        while (y < size.height) {
+            drawLine(gridColor, androidx.compose.ui.geometry.Offset(0f, y), androidx.compose.ui.geometry.Offset(size.width, y), 0.5.dp.toPx())
+            y += step
+        }
+    }
+}
+
+@Composable
+private fun ColorEditor(
+    color: Int,
+    gradientEnd: Int?,
+    gradientType: String,
+    onColor: (Int) -> Unit,
+    onGradient: (Int?) -> Unit,
+    onGradientType: (String) -> Unit,
+) {
+    var hex by remember(color) { mutableStateOf("#%08X".format(color)) }
+    var recentColors by remember { mutableStateOf(listOf<Int>()) }
+    var favoriteColors by remember { mutableStateOf(listOf<Int>()) }
+    fun applyColor(value: Int) {
+        onColor(value)
+        recentColors = (listOf(value) + recentColors).distinct().take(8)
+        hex = "#%08X".format(value)
+    }
+    val colors = listOf(0xFFF5F7FF.toInt(), 0xFF74E0B2.toInt(), 0xFFB9A2FF.toInt(), 0xFFFFC979.toInt(), 0xFFFF8198.toInt(), 0xFF53C7E8.toInt(), 0xFF121827.toInt())
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp)) {
+        Text("COLOR · HEX / RGB / HSV / OPACITY", color = Color(0xFF9BA8C3), style = MaterialTheme.typography.labelSmall, letterSpacing = 0.6.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = hex,
+                onValueChange = { value ->
+                    hex = value.uppercase().take(9)
+                    val digits = hex.removePrefix("#")
+                    if (digits.length == 6 || digits.length == 8) {
+                        digits.toLongOrNull(16)?.let { parsed -> applyColor(if (digits.length == 6) (0xFF000000L or parsed).toInt() else parsed.toInt()) }
+                    }
+                },
+                label = { Text("ARGB hex") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Box(Modifier.padding(start = 10.dp).size(42.dp).clip(CircleShape).background(Color(color)))
+        }
+        colors.chunked(7).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(vertical = 5.dp)) {
+                row.forEach { swatch ->
+                    Box(
+                        Modifier.size(30.dp).clip(CircleShape).background(Color(swatch))
+                            .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                            .clickable { applyColor(swatch) },
+                    )
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Recent & saved colors", color = Color(0xFF9BA8C3), style = MaterialTheme.typography.labelSmall)
+            TextButton(onClick = { favoriteColors = (favoriteColors + color).distinct().take(12) }) { Text("☆ Save current") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            (favoriteColors + recentColors).distinct().forEach { saved ->
+                Box(Modifier.size(28.dp).clip(CircleShape).background(Color(saved)).clickable { applyColor(saved) })
+            }
+        }
+        val r = AndroidColor.red(color)
+        val g = AndroidColor.green(color)
+        val b = AndroidColor.blue(color)
+        listOf("R" to r, "G" to g, "B" to b).forEach { (label, value) ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.width(22.dp), color = Color(0xFF9BA8C3))
+                Slider(value = value.toFloat(), onValueChange = { channel ->
+                    val next = when (label) {
+                        "R" -> AndroidColor.argb(AndroidColor.alpha(color), channel.toInt(), g, b)
+                        "G" -> AndroidColor.argb(AndroidColor.alpha(color), r, channel.toInt(), b)
+                        else -> AndroidColor.argb(AndroidColor.alpha(color), r, g, channel.toInt())
+                    }
+                    applyColor(next)
+                }, valueRange = 0f..255f)
+            }
+        }
+        val hsv = FloatArray(3).also { AndroidColor.colorToHSV(color, it) }
+        listOf(0 to 360f, 1 to 1f, 2 to 1f).forEach { (channel, max) ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(listOf("H", "S", "V")[channel], Modifier.width(22.dp), color = Color(0xFF9BA8C3))
+                Slider(value = hsv[channel], onValueChange = { updated ->
+                    hsv[channel] = updated
+                    val next = AndroidColor.HSVToColor(AndroidColor.alpha(color), hsv)
+                    applyColor(next)
+                }, valueRange = 0f..max)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Alpha", Modifier.width(50.dp), color = Color(0xFF9BA8C3))
+            Slider(value = AndroidColor.alpha(color).toFloat(), onValueChange = { alpha ->
+                val next = AndroidColor.argb(alpha.toInt(), r, g, b)
+                applyColor(next)
+            }, valueRange = 0f..255f)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Gradient", color = Color(0xFFB8C2D8))
+            Switch(checked = gradientEnd != null, onCheckedChange = { enabled -> onGradient(if (enabled) colors[2] else null) })
+        }
+        if (gradientEnd != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("End color", Modifier.width(70.dp), color = Color(0xFF9BA8C3))
+                colors.forEach { swatch ->
+                    Box(Modifier.padding(3.dp).size(25.dp).clip(CircleShape).background(Color(swatch)).clickable { onGradient(swatch) })
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("linear", "radial").forEach { type ->
+                    FilterChip(gradientType == type, onClick = { onGradientType(type) }, label = { Text(type.replaceFirstChar(Char::uppercase)) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NumericProperty(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onValue: (Float) -> Unit) {
+    var input by remember(value) { mutableStateOf("%.1f".format(java.util.Locale.US, value)) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = Color(0xFFB8C2D8), style = MaterialTheme.typography.labelSmall)
+        OutlinedTextField(
+            value = input,
+            onValueChange = { text ->
+                input = text.filter { it.isDigit() || it == '.' }.take(6)
+                input.toFloatOrNull()?.let { onValue(it.coerceIn(range)) }
+            },
+            singleLine = true,
+            modifier = Modifier.width(92.dp),
+        )
     }
 }
 
