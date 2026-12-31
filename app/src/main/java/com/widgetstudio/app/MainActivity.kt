@@ -56,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.shadow
@@ -853,7 +855,7 @@ private fun SliderProperty(label: String, value: Float, range: ClosedFloatingPoi
 private fun elementShape(element: WidgetElement): androidx.compose.ui.graphics.Shape =
     when (element.shape) {
         "circle" -> CircleShape
-        "square", "rectangle" -> androidx.compose.foundation.shape.RectangleShape
+        "square", "rectangle" -> RectangleShape
         "oval" -> androidx.compose.foundation.shape.RoundedCornerShape(percent = 50)
         "triangle" -> GenericShape { size, _ ->
             moveTo(size.width / 2, 0f); lineTo(size.width, size.height); lineTo(0f, size.height); close()
