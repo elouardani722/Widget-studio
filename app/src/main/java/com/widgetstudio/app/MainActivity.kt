@@ -107,6 +107,18 @@ class MainActivity : ComponentActivity() {
 private fun snap(value: Float, step: Float, enabled: Boolean): Float =
     if (!enabled || step <= 0f) value else (value / step).roundToInt() * step
 
+private fun decodeImagePreview(path: String): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > 1280 || bounds.outHeight / sampleSize > 1280) sampleSize *= 2
+    return BitmapFactory.decodeFile(
+        path,
+        BitmapFactory.Options().apply { inSampleSize = sampleSize },
+    )
+}
+
 private val ink = Color(0xFF0A1020)
 private val panel = Color(0xFF141D31)
 private val accent = Color(0xFF9C8CFF)
@@ -119,10 +131,17 @@ private fun WidgetStudioApp(viewModel: WidgetStudioViewModel) {
     val dark by viewModel.darkTheme.collectAsStateWithLifecycle()
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val current by viewModel.current.collectAsStateWithLifecycle()
+    val viewModelError by viewModel.error.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var pendingReplaceImageId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(viewModelError) {
+        viewModelError?.let {
+            snackbar.showSnackbar(it)
+            viewModel.clearError()
+        }
+    }
     val context = LocalContext.current
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
@@ -514,7 +533,12 @@ private fun EditorScreen(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp)
                 .aspectRatio(project.canvasWidth.toFloat() / project.canvasHeight.toFloat())
                 .clip(RoundedCornerShape(26.dp))
-                .background(Color(project.backgroundColor))
+                .background(
+                    project.backgroundEndColor?.let { end ->
+                        if (project.backgroundGradientType == "radial") Brush.radialGradient(listOf(Color(project.backgroundColor), Color(end)))
+                        else Brush.linearGradient(listOf(Color(project.backgroundColor), Color(end)))
+                    } ?: Brush.linearGradient(listOf(Color(project.backgroundColor), Color(project.backgroundColor))),
+                )
                 .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(26.dp)),
         ) {
             val maxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
@@ -575,7 +599,7 @@ private fun EditorScreen(
                             val image = remember(element.imagePath) {
                                 element.imagePath?.let { path ->
                                     if (path.startsWith("widget-assets/") && !path.contains("..")) {
-                                        BitmapFactory.decodeFile(File(context.filesDir, path).absolutePath)?.asImageBitmap()
+                                        decodeImagePreview(File(context.filesDir, path).absolutePath)?.asImageBitmap()
                                     } else null
                                 }
                             }
@@ -596,10 +620,12 @@ private fun EditorScreen(
                         }
                         "PROGRESS" -> {
                             Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f))) {
-                                Box(Modifier.fillMaxWidth(0.72f).fillMaxSize().background(brush, CircleShape))
+                                Box(Modifier.fillMaxWidth(element.progress).fillMaxSize().background(brush, CircleShape))
                             }
                         }
-                        "SHAPE" -> Unit
+                        "SHAPE" -> if (element.text.isNotBlank()) {
+                            Text(element.text, color = Color(element.color), fontSize = element.size.sp, maxLines = 2)
+                        }
                         else -> Text(
                             text = when (element.type) {
                                 "CLOCK" -> java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
@@ -618,6 +644,7 @@ private fun EditorScreen(
                                 else -> TextAlign.Start
                             },
                             maxLines = 3,
+                            color = Color(element.color),
                             modifier = Modifier.fillMaxWidth()
                                 .then(element.textBackgroundColor?.let { Modifier.background(Color(it), RoundedCornerShape(6.dp)).padding(4.dp) } ?: Modifier),
                             style = TextStyle(
@@ -730,6 +757,9 @@ private fun EditorScreen(
                 SliderProperty("Font size", selected.size, 10f..64f, onValue = { value ->
                     onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(size = value) else it }) }
                 })
+                NumericProperty("Font size", selected.size, 10f..64f) { value ->
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(size = value) else it }) }
+                }
                 SliderProperty("Letter spacing", selected.letterSpacing, -0.2f..1f, onValue = { value ->
                     onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(letterSpacing = value) else it }) }
                 })
@@ -766,6 +796,11 @@ private fun EditorScreen(
                     NumericProperty("Corner radius", selected.cornerRadius, 0f..128f) { value ->
                         onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(cornerRadius = value, cornerTopStart = value, cornerTopEnd = value, cornerBottomStart = value, cornerBottomEnd = value) else it }) }
                     }
+                    if (selected.type == "PROGRESS") {
+                        SliderProperty("Progress value", selected.progress, 0f..1f, onValue = { value ->
+                            onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(progress = value) else it }) }
+                        })
+                    }
                     listOf("Top left" to "cornerTopStart", "Top right" to "cornerTopEnd", "Bottom right" to "cornerBottomEnd", "Bottom left" to "cornerBottomStart").forEach { (label, corner) ->
                         val value = when (corner) {
                             "cornerTopStart" -> selected.cornerTopStart
@@ -788,7 +823,7 @@ private fun EditorScreen(
                 SliderProperty("Border width", selected.borderWidth, 0f..16f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(borderWidth = value) else it }) } })
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("fill", "border", "shadow").forEach { target ->
+                (listOf("fill", "border", "shadow") + if (selected.type == "TEXT") listOf("background") else emptyList()).forEach { target ->
                     FilterChip(colorTarget == target, onClick = { colorTarget = target }, label = { Text(target.replaceFirstChar(Char::uppercase)) })
                 }
             }
@@ -796,6 +831,7 @@ private fun EditorScreen(
                 color = when (colorTarget) {
                     "border" -> selected.borderColor
                     "shadow" -> selected.shadowColor
+                    "background" -> selected.textBackgroundColor ?: 0xFF172033.toInt()
                     else -> selected.color
                 },
                 gradientEnd = selected.gradientEndColor,
@@ -804,6 +840,7 @@ private fun EditorScreen(
                     onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) when (colorTarget) {
                         "border" -> it.copy(borderColor = value)
                         "shadow" -> it.copy(shadowColor = value)
+                        "background" -> it.copy(textBackgroundColor = value)
                         else -> it.copy(color = value)
                     } else it }) }
                 },
@@ -820,9 +857,19 @@ private fun EditorScreen(
             SliderProperty("Shadow Y", selected.shadowOffsetY, -32f..32f, onValue = { value -> onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(shadowOffsetY = value) else it }) } })
             if (selected.type == "TEXT") {
                 FilterChip(selected.textBackgroundColor != null, onClick = {
-                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(textBackgroundColor = it.textBackgroundColor ?: 0xFF172033.toInt()) else it }) }
-                }, label = { Text(if (selected.textBackgroundColor == null) "Add text background" else "Text background on") })
+                    onUpdate { p -> p.copy(elements = p.elements.map { if (it.id == selected.id) it.copy(textBackgroundColor = if (it.textBackgroundColor == null) 0xFF172033.toInt() else null) else it }) }
+                }, label = { Text(if (selected.textBackgroundColor == null) "Add text background" else "Remove text background") })
             }
+        } else {
+            Text("CANVAS BACKGROUND", Modifier.padding(start = 20.dp, top = 8.dp), color = accent, style = MaterialTheme.typography.labelMedium)
+            ColorEditor(
+                color = project.backgroundColor,
+                gradientEnd = project.backgroundEndColor,
+                gradientType = project.backgroundGradientType,
+                onColor = { color -> onUpdate { it.copy(backgroundColor = color) } },
+                onGradient = { color -> onUpdate { it.copy(backgroundEndColor = color) } },
+                onGradientType = { type -> onUpdate { it.copy(backgroundGradientType = type) } },
+            )
         }
         Text("LAYERS", Modifier.padding(start = 20.dp, top = 12.dp, bottom = 4.dp), color = accent, style = MaterialTheme.typography.labelMedium, letterSpacing = 1.2.sp)
         project.elements.asReversed().forEach { layer ->

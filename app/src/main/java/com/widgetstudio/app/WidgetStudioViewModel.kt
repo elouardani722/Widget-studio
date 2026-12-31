@@ -1,6 +1,7 @@
 package com.widgetstudio.app
 
 import android.app.Application
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -34,6 +35,8 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
     val current: StateFlow<WidgetProject?> = mutableCurrent.asStateFlow()
     private val mutableDarkTheme = MutableStateFlow(true)
     val darkTheme: StateFlow<Boolean> = mutableDarkTheme.asStateFlow()
+    private val mutableError = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = mutableError.asStateFlow()
     private var saveJob: Job? = null
     private val undoStack = ArrayDeque<WidgetProject>()
     private val redoStack = ArrayDeque<WidgetProject>()
@@ -107,6 +110,7 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun addElement(type: String) {
+        if (!ensureElementCapacity()) return
         val defaults = when (type) {
             "CLOCK" -> "09:41" to 30f
             "SHAPE" -> "LABEL" to 14f
@@ -128,6 +132,8 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun addShape(shape: String) {
+        require(shape in setOf("square", "rectangle", "rounded", "circle", "oval", "triangle", "diamond", "pentagon", "hexagon", "star", "line", "arrow"))
+        if (!ensureElementCapacity()) return
         updateProject { project ->
             project.copy(elements = project.elements + WidgetElement(
                 type = "SHAPE",
@@ -183,19 +189,23 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
             onComplete(Result.failure(IllegalStateException("Create a project before importing an image.")))
             return
         }
+        if (replaceId == null && !ensureElementCapacity()) {
+            onComplete(Result.failure(IllegalStateException(mutableError.value ?: "Project element limit reached.")))
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val result = runCatching {
                 val resolver = getApplication<Application>().contentResolver
                 val mime = resolver.getType(uri) ?: error("The selected file is not a supported image.")
                 val extension = when (mime.lowercase()) {
                     "image/png" -> "png"
-                    "image/jpeg" -> "jpg"
+                    "image/jpeg", "image/jpg" -> "jpg"
                     "image/webp" -> "webp"
                     else -> error("Choose a PNG, JPEG, or WebP image.")
                 }
                 val input = resolver.openInputStream(uri) ?: error("The selected image could not be opened.")
+                val destination = File(getApplication<Application>().filesDir, "widget-assets/${UUID.randomUUID()}.$extension")
                 val path = input.use { stream ->
-                    val destination = File(getApplication<Application>().filesDir, "widget-assets/${UUID.randomUUID()}.$extension")
                     destination.parentFile?.mkdirs()
                     FileOutputStream(destination).use { output ->
                         val buffer = ByteArray(8_192)
@@ -208,6 +218,7 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
                             output.write(buffer, 0, count)
                         }
                     }
+                    validateImageFile(destination)
                     "widget-assets/${destination.name}"
                 }
                 val image = WidgetElement(
@@ -219,10 +230,11 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
                     x = 0.15f,
                     y = 0.2f,
                 )
-                val updated = project.copy(elements = if (replaceId == null) {
+                val existingImage = project.elements.firstOrNull { it.id == replaceId && it.type == "IMAGE" }
+                val updated = project.copy(elements = if (replaceId == null || existingImage == null) {
                     project.elements + image
                 } else {
-                    project.elements.map { if (it.id == replaceId && it.type == "IMAGE") image.copy(id = it.id) else it }
+                    project.elements.map { if (it.id == existingImage.id) image.copy(id = existingImage.id) else it }
                 })
                 withContext(Dispatchers.Main) {
                     mutableCurrent.value = updated
@@ -251,10 +263,21 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun duplicateElement(id: String) {
+        if (!ensureElementCapacity()) return
         updateProject { project ->
             val element = project.elements.firstOrNull { it.id == id } ?: return@updateProject project
             val duplicate = element.copy(id = UUID.randomUUID().toString(), x = (element.x + 0.04f).coerceAtMost(0.9f), y = (element.y + 0.04f).coerceAtMost(0.85f))
             project.copy(elements = project.elements + duplicate)
+        }
+
+        fun clearError() {
+            mutableError.value = null
+        }
+
+        private fun ensureElementCapacity(): Boolean {
+            if ((mutableCurrent.value?.elements?.size ?: 0) < ProjectCodec.MAX_ELEMENTS) return true
+            mutableError.value = "A project can contain at most ${ProjectCodec.MAX_ELEMENTS} elements."
+            return false
         }
     }
 
@@ -273,12 +296,32 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
 
     private fun saveImageBytes(bytes: ByteArray): String {
         require(bytes.size <= 8_000_000) { "Images are limited to 8 MB." }
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        requireValidImageDimensions(options.outWidth, options.outHeight)
         val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-        val extension = if (bytes.size >= pngSignature.size && bytes.copyOfRange(0, pngSignature.size).contentEquals(pngSignature)) "png" else "jpg"
+        val extension = when {
+            bytes.size >= pngSignature.size && bytes.copyOfRange(0, pngSignature.size).contentEquals(pngSignature) -> "png"
+            bytes.size > 12 && bytes.copyOfRange(0, 4).contentEquals("RIFF".toByteArray()) &&
+                bytes.copyOfRange(8, 12).contentEquals("WEBP".toByteArray()) -> "webp"
+            else -> "jpg"
+        }
         val file = File(getApplication<Application>().filesDir, "widget-assets/${UUID.randomUUID()}.$extension")
         file.parentFile?.mkdirs()
         file.writeBytes(bytes)
         return "widget-assets/${file.name}"
+    }
+
+    private fun validateImageFile(file: File) {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, options)
+        requireValidImageDimensions(options.outWidth, options.outHeight)
+    }
+
+    private fun requireValidImageDimensions(width: Int, height: Int) {
+        require(width > 0 && height > 0 && width.toLong() * height.toLong() <= 100_000_000L) {
+            "The selected file is not a supported image or has excessive dimensions."
+        }
     }
 
     private fun safeAssetPath(path: String?): String? {

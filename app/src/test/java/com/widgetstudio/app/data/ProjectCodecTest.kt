@@ -16,6 +16,8 @@ class ProjectCodecTest {
             canvasWidth = 4,
             canvasHeight = 2,
             backgroundColor = 0xFF102030.toInt(),
+            backgroundEndColor = 0xFF405060.toInt(),
+            backgroundGradientType = "radial",
             elements = listOf(
                 WidgetElement(type = "CLOCK", text = "09:41", x = 0.2f, y = 0.3f, size = 28f),
                 WidgetElement(type = "TEXT", text = "Hello", x = 0.1f, y = 0.7f),
@@ -28,6 +30,8 @@ class ProjectCodecTest {
         assertEquals(original.canvasWidth, imported.canvasWidth)
         assertEquals(original.canvasHeight, imported.canvasHeight)
         assertEquals(original.backgroundColor, imported.backgroundColor)
+        assertEquals(original.backgroundEndColor, imported.backgroundEndColor)
+        assertEquals(original.backgroundGradientType, imported.backgroundGradientType)
         assertEquals(original.elements.map { it.copy(id = "") }, imported.elements.map { it.copy(id = "") })
     }
 

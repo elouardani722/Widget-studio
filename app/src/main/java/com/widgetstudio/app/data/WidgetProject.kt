@@ -45,6 +45,7 @@ data class WidgetElement(
     val imagePath: String? = null,
     val imageData: String? = null,
     val imageScale: String = "crop",
+    val progress: Float = 0.72f,
 )
 
 data class WidgetProject(
@@ -53,13 +54,15 @@ data class WidgetProject(
     val canvasWidth: Int = 4,
     val canvasHeight: Int = 2,
     val backgroundColor: Int = 0xFF172033.toInt(),
+    val backgroundEndColor: Int? = null,
+    val backgroundGradientType: String = "linear",
     val elements: List<WidgetElement> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
 object ProjectCodec {
     private const val MAX_PROJECT_BYTES = 16_000_000
-    private const val MAX_ELEMENTS = 64
+    const val MAX_ELEMENTS = 64
     private val supportedTypes = setOf("TEXT", "CLOCK", "BATTERY", "IMAGE", "PROGRESS", "DATE", "SHAPE")
     private val supportedShapes = setOf(
         "square", "rectangle", "rounded", "circle", "oval", "triangle", "diamond",
@@ -71,6 +74,7 @@ object ProjectCodec {
         val elements = JSONArray()
         project.elements.forEach { element ->
             require(element.type in supportedTypes) { "Unsupported element type: ${element.type}" }
+            require(element.shape in supportedShapes) { "Unsupported shape: ${element.shape}" }
             require(element.imageData == null || element.imageData.length <= 11_000_000) { "Image asset is too large." }
             val json = JSONObject()
                     .put("id", element.id)
@@ -108,6 +112,7 @@ object ProjectCodec {
                     .put("locked", element.locked)
                     .put("imageScale", element.imageScale)
                     .put("gradientType", element.gradientType)
+                    .put("progress", element.progress)
             element.gradientEndColor?.let { json.put("gradientEndColor", it) }
             element.textBackgroundColor?.let { json.put("textBackgroundColor", it) }
             element.imagePath?.let { json.put("imagePath", it) }
@@ -122,8 +127,10 @@ object ProjectCodec {
             .put("canvasWidth", project.canvasWidth.coerceIn(1, 8))
             .put("canvasHeight", project.canvasHeight.coerceIn(1, 8))
             .put("backgroundColor", project.backgroundColor)
+            .put("backgroundGradientType", project.backgroundGradientType)
             .put("updatedAt", project.updatedAt)
             .put("elements", elements)
+            .also { root -> project.backgroundEndColor?.let { root.put("backgroundEndColor", it) } }
             .toString(2)
     }
 
@@ -190,6 +197,7 @@ object ProjectCodec {
                 imagePath = item.optString("imagePath").takeIf(String::isNotBlank),
                 imageData = imageData,
                 imageScale = item.optString("imageScale", "crop").takeIf { it in setOf("crop", "fit", "fill") } ?: "crop",
+                progress = item.optDouble("progress", 0.72).toFloat().safeRange(0f, 1f, 0.72f),
             )
         }
         return WidgetProject(
@@ -198,6 +206,8 @@ object ProjectCodec {
             canvasWidth = root.optInt("canvasWidth", 4).coerceIn(1, 8),
             canvasHeight = root.optInt("canvasHeight", 2).coerceIn(1, 8),
             backgroundColor = root.optInt("backgroundColor", 0xFF172033.toInt()),
+            backgroundEndColor = if (root.has("backgroundEndColor")) root.optInt("backgroundEndColor") else null,
+            backgroundGradientType = root.optString("backgroundGradientType", "linear").takeIf { it in setOf("linear", "radial") } ?: "linear",
             elements = elements,
             updatedAt = System.currentTimeMillis(),
         )
