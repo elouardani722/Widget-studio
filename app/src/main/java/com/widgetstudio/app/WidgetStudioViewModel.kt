@@ -269,16 +269,16 @@ class WidgetStudioViewModel(application: Application) : AndroidViewModel(applica
             val duplicate = element.copy(id = UUID.randomUUID().toString(), x = (element.x + 0.04f).coerceAtMost(0.9f), y = (element.y + 0.04f).coerceAtMost(0.85f))
             project.copy(elements = project.elements + duplicate)
         }
+    }
 
-        fun clearError() {
-            mutableError.value = null
-        }
+    fun clearError() {
+        mutableError.value = null
+    }
 
-        private fun ensureElementCapacity(): Boolean {
-            if ((mutableCurrent.value?.elements?.size ?: 0) < ProjectCodec.MAX_ELEMENTS) return true
-            mutableError.value = "A project can contain at most ${ProjectCodec.MAX_ELEMENTS} elements."
-            return false
-        }
+    private fun ensureElementCapacity(): Boolean {
+        if ((mutableCurrent.value?.elements?.size ?: 0) < ProjectCodec.MAX_ELEMENTS) return true
+        mutableError.value = "A project can contain at most ${ProjectCodec.MAX_ELEMENTS} elements."
+        return false
     }
 
     fun reorderElement(id: String, direction: Int) {
